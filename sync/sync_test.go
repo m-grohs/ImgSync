@@ -48,6 +48,23 @@ func TestPendingPages(t *testing.T) {
 	}
 }
 
+func TestChapterStatusLine(t *testing.T) {
+	status := newChapterStatus(3)
+	if got, want := status.line(), "Overall · 3 of 3 chapters left"; got != want {
+		t.Errorf("initial line = %q, want %q", got, want)
+	}
+	status.chapterDone()
+	if got, want := status.line(), "Overall · 2 of 3 chapters left"; got != want {
+		t.Errorf("after one chapter = %q, want %q", got, want)
+	}
+	status.chapterDone()
+	status.chapterDone()
+	status.chapterDone()
+	if got, want := status.line(), "Overall · 0 of 3 chapters left"; got != want {
+		t.Errorf("after all chapters = %q, want %q", got, want)
+	}
+}
+
 func TestSummaryText(t *testing.T) {
 	s := Summary{
 		New:         71,
@@ -972,5 +989,59 @@ func TestSyncSeriesLimit(t *testing.T) {
 	}
 	if synced["001"] {
 		t.Fatal("a partially downloaded chapter must not be marked synced")
+	}
+}
+
+func TestDownloadSeriesCallsChapterCallback(t *testing.T) {
+	disableProgress(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("img"))
+	}))
+	defer srv.Close()
+
+	st, err := state.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	bookmark := state.Bookmark{Slug: "test", Title: "Test", URL: srv.URL + "/series/test"}
+	plans := []chapterPlan{
+		{
+			ref: discover.ChapterRef{Number: "001"},
+			chapter: &discover.Chapter{
+				Number: "001", URL: srv.URL + "/chapter/1",
+				Pages: []discover.Page{{Index: 0, URL: srv.URL + "/img/1.png"}},
+			},
+			pending: 1,
+		},
+		{
+			ref: discover.ChapterRef{Number: "002"},
+			chapter: &discover.Chapter{
+				Number: "002", URL: srv.URL + "/chapter/2",
+				Pages: []discover.Page{{Index: 0, URL: srv.URL + "/img/2.png"}},
+			},
+			pending: 1,
+		},
+	}
+
+	f := fetch.New()
+	defer f.Close()
+
+	done := 0
+	summary, err := downloadSeries(
+		t.Context(), f, st, bookmark, t.TempDir(), plans, false, false, nil,
+		func() { done++ },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done != 2 {
+		t.Errorf("chapter callback ran %d times, want 2", done)
+	}
+	if summary.New != 2 {
+		t.Errorf("summary = %+v, want 2 new pages", summary)
 	}
 }

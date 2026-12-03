@@ -136,6 +136,11 @@ Chapters the site marks as locked are reported as `N locked` in the run summary.
 They are not failures: each run retries them, and they download once the site
 makes them available. `run --verbose` logs the chapter and reason.
 
+While downloading, the live progress area shows the current series and chapter.
+A status line above it counts the chapters still queued across the whole run.
+When a run has problems, the summary still lists the chapters that completed
+before the errors, so a partial failure does not hide downloaded work.
+
 `reset` deletes the database, losing all bookmarks and sync history. It keeps
 downloaded files, config, and logs. Scripts need `--yes` to skip the prompt. An
 old Python `state.sqlite` at the same path is left alone and causes an error;

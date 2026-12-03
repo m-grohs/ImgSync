@@ -2,6 +2,7 @@ package progress
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -190,5 +191,125 @@ func TestBarLineNarrowTerminal(t *testing.T) {
 	line := barLine("A Very Long Series Name", "Chapter 012", "pages", 1, 10, 1.0, "~9s")
 	if runeLen(line) > 65 {
 		t.Errorf("barLine() = %q, length %d, want <= 65", line, runeLen(line))
+	}
+}
+
+func setupProgressOutput(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	mu.Lock()
+	oldEnabled, oldOut, oldActive := enabled, out, active
+	oldStatus, oldStatusShown, oldBarShown := statusText, statusShown, barShown
+	enabled, out, active = true, &buf, nil
+	statusText, statusShown, barShown = "", false, false
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		enabled, out, active = oldEnabled, oldOut, oldActive
+		statusText, statusShown, barShown = oldStatus, oldStatusShown, oldBarShown
+		mu.Unlock()
+	})
+	return &buf
+}
+
+func TestStatusLineAboveBar(t *testing.T) {
+	t.Setenv("COLUMNS", "100")
+	buf := setupProgressOutput(t)
+
+	SetStatus("Overall · 2 of 3 chapters left")
+	bar := New("Series", "Chapter 001", "pages", 4)
+	bar.SetDetail("Chapter 002")
+
+	text := buf.String()
+	statusAt := strings.LastIndex(text, "Overall")
+	barAt := strings.LastIndex(text, "Series")
+	if statusAt == -1 || barAt == -1 {
+		t.Fatalf("status or bar missing from output: %q", text)
+	}
+	if statusAt > barAt {
+		t.Errorf("status should be drawn above the bar: %q", text)
+	}
+
+	SetStatus("Overall · 1 of 3 chapters left")
+	text = buf.String()
+	if !strings.Contains(text, "1 of 3 chapters left") {
+		t.Errorf("updated status missing from output: %q", text)
+	}
+	if strings.LastIndex(text, "Overall") > strings.LastIndex(text, "Series") {
+		t.Errorf("status update should stay above the bar: %q", text)
+	}
+
+	bar.Clear()
+	mu.Lock()
+	statusKept, barKept := statusShown, barShown
+	mu.Unlock()
+	if !statusKept || barKept {
+		t.Errorf("Clear() statusShown = %v, barShown = %v; want true, false", statusKept, barKept)
+	}
+
+	ClearStatus()
+	mu.Lock()
+	statusKept = statusShown
+	mu.Unlock()
+	if statusKept {
+		t.Error("ClearStatus() left the status line visible")
+	}
+}
+
+func TestStatusWriterRedrawsAboveLog(t *testing.T) {
+	t.Setenv("COLUMNS", "100")
+	buf := setupProgressOutput(t)
+
+	SetStatus("Overall · 1 of 1 chapters left")
+	New("Series", "Chapter 001", "pages", 4)
+	if _, err := fmt.Fprint(Writer(buf), "chapter warning\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	text := buf.String()
+	logAt := strings.LastIndex(text, "chapter warning")
+	statusAt := strings.LastIndex(text, "Overall")
+	barAt := strings.LastIndex(text, "Series")
+	if logAt == -1 || statusAt == -1 || barAt == -1 {
+		t.Fatalf("output is missing a log, status or bar: %q", text)
+	}
+	if !(logAt < statusAt && statusAt < barAt) {
+		t.Errorf("log should be written above the status and bar: %q", text)
+	}
+}
+
+func TestDisabledStatusWritesNothing(t *testing.T) {
+	buf := setupProgressOutput(t)
+	SetEnabled(false)
+	defer SetEnabled(true)
+	buf.Reset()
+
+	SetStatus("Overall · 3 of 3 chapters left")
+	New("Series", "Chapter 001", "pages", 2)
+	if buf.Len() != 0 {
+		t.Errorf("disabled progress wrote output: %q", buf.String())
+	}
+	mu.Lock()
+	text := statusText
+	mu.Unlock()
+	if text != "" {
+		t.Errorf("disabled progress stored status %q", text)
+	}
+}
+
+func TestFinishClearsStatus(t *testing.T) {
+	buf := setupProgressOutput(t)
+	SetStatus("Overall · 1 of 1 chapters left")
+	bar := New("Series", "Chapter 001", "pages", 2)
+	bar.Finish()
+
+	mu.Lock()
+	status, shownStatus, shownBar := statusText, statusShown, barShown
+	mu.Unlock()
+	if status != "" || shownStatus || shownBar {
+		t.Errorf("Finish() state = %q, %v, %v; want empty", status, shownStatus, shownBar)
+	}
+	if !strings.Contains(buf.String(), "Series") {
+		t.Errorf("Finish() did not render the final bar: %q", buf.String())
 	}
 }

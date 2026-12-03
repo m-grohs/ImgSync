@@ -1,6 +1,7 @@
-// Package progress renders a single-line progress bar on stderr while a
-// command runs. It stays out of the way when output is redirected: the bar is
-// disabled whenever stderr is not a terminal or IMGSYNC_NO_PROGRESS is set.
+// Package progress renders transient progress lines on stderr while a command
+// runs. The active bar may be preceded by a whole-run status line. It stays out
+// of the way when output is redirected: rendering is disabled whenever stderr
+// is not a terminal or IMGSYNC_NO_PROGRESS is set.
 package progress
 
 import (
@@ -23,10 +24,13 @@ const (
 )
 
 var (
-	mu      sync.Mutex
-	enabled = detectEnabled()
-	active  *Bar
-	out     io.Writer = os.Stderr
+	mu          sync.Mutex
+	enabled     = detectEnabled()
+	active      *Bar
+	out         io.Writer = os.Stderr
+	statusText  string
+	statusShown bool
+	barShown    bool
 )
 
 func detectEnabled() bool {
@@ -57,10 +61,37 @@ func SetEnabled(v bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	enabled = v
-	if !v && active != nil {
-		fmt.Fprint(out, "\r\x1b[K")
+	if !v {
+		clearLiveLocked()
+		statusText = ""
 		active = nil
 	}
+}
+
+// SetStatus replaces the transient status line shown above the active bar. An
+// empty string removes it. The status line stays visible between bars, which
+// lets a whole-run summary follow the current series.
+func SetStatus(text string) {
+	mu.Lock()
+	defer mu.Unlock()
+	if !enabled {
+		return
+	}
+	statusText = text
+	clearLiveLocked()
+	drawLiveLocked()
+}
+
+// ClearStatus removes the transient status line, keeping any active bar.
+func ClearStatus() {
+	mu.Lock()
+	defer mu.Unlock()
+	if !enabled {
+		return
+	}
+	statusText = ""
+	clearLiveLocked()
+	drawLiveLocked()
 }
 
 // Bar is a live progress line. Methods are safe for concurrent use.
@@ -155,8 +186,16 @@ func (b *Bar) Finish() {
 	if !enabled || active != b {
 		return
 	}
-	fmt.Fprint(out, "\r\x1b[K", b.lineLocked(), "\n")
+	if statusShown {
+		clearLiveLocked()
+		fmt.Fprint(out, b.lineLocked(), "\n")
+	} else {
+		fmt.Fprint(out, "\r\x1b[K", b.lineLocked(), "\n")
+	}
 	active = nil
+	barShown = false
+	statusShown = false
+	statusText = ""
 }
 
 // Clear removes a transient bar without leaving a line behind. Indexing
@@ -171,7 +210,7 @@ func (b *Bar) Clear() {
 	if !enabled || active != b {
 		return
 	}
-	fmt.Fprint(out, "\r\x1b[K")
+	clearBarLocked()
 	active = nil
 }
 
@@ -180,7 +219,68 @@ func (b *Bar) drawLocked() {
 		return
 	}
 	b.lastDraw = time.Now()
-	fmt.Fprint(out, "\r\x1b[K", b.lineLocked())
+	switch {
+	case barShown:
+		fmt.Fprint(out, "\r\x1b[K", b.lineLocked())
+	case statusShown:
+		fmt.Fprint(out, "\n\r\x1b[K", b.lineLocked())
+		barShown = true
+	default:
+		fmt.Fprint(out, "\r\x1b[K", b.lineLocked())
+		barShown = true
+	}
+}
+
+// clearLiveLocked erases the status and bar lines and leaves the cursor on the
+// topmost transient line. It is used before logs and full redraws.
+func clearLiveLocked() {
+	if barShown {
+		fmt.Fprint(out, "\r\x1b[K")
+		barShown = false
+		if statusShown {
+			fmt.Fprint(out, "\x1b[1A")
+		}
+	}
+	if statusShown {
+		fmt.Fprint(out, "\r\x1b[K")
+		statusShown = false
+	}
+}
+
+// clearBarLocked erases the bar line, keeping the status line above it.
+func clearBarLocked() {
+	if !barShown {
+		return
+	}
+	fmt.Fprint(out, "\r\x1b[K")
+	barShown = false
+	if statusShown {
+		fmt.Fprint(out, "\x1b[1A")
+	}
+}
+
+// drawLiveLocked draws the status line (when present) followed by the active
+// bar. It assumes the cursor is on the first transient line.
+func drawLiveLocked() {
+	if !enabled {
+		return
+	}
+	if statusText != "" {
+		fmt.Fprint(out, "\r\x1b[K", statusLine(statusText))
+		statusShown = true
+	}
+	if active != nil {
+		if statusShown {
+			fmt.Fprint(out, "\n\r")
+		}
+		fmt.Fprint(out, "\r\x1b[K", active.lineLocked())
+		barShown = true
+	}
+}
+
+func statusLine(text string) string {
+	st := ui.Style{Enabled: ui.ColorsEnabled(out)}
+	return st.Dim(truncateLabel(text, terminalWidth()))
 }
 
 func (b *Bar) lineLocked() string {
@@ -324,11 +424,11 @@ type barWriter struct {
 func (w *barWriter) Write(p []byte) (int, error) {
 	mu.Lock()
 	defer mu.Unlock()
-	if !enabled || active == nil {
+	if !enabled || (active == nil && !statusShown) {
 		return w.out.Write(p)
 	}
 
-	fmt.Fprint(w.out, "\r\x1b[K")
+	clearLiveLocked()
 	n, err := w.out.Write(p)
 	if err != nil {
 		return n, err
@@ -336,6 +436,6 @@ func (w *barWriter) Write(p []byte) (int, error) {
 	if n > 0 && p[n-1] != '\n' {
 		fmt.Fprint(w.out, "\n")
 	}
-	active.drawLocked()
+	drawLiveLocked()
 	return n, nil
 }

@@ -25,14 +25,33 @@ func renderRunReportStyled(result sync.Result, elapsed time.Duration, dryRun boo
 			st.Error(ui.Cross),
 			st.Bold(fmt.Sprintf("Sync finished with %d %s in %s",
 				len(failures), plural(len(failures), "problem", "problems"), ui.Duration(elapsed))))
+		completed := 0
+		for _, item := range result.Bookmarks {
+			if len(item.Summary.NewChapters) == 0 {
+				continue
+			}
+			if completed == 0 {
+				fmt.Fprintf(&b, "  %s\n", st.Bold(downloadHeading(dryRun)))
+			}
+			fmt.Fprintf(&b, "    %s %s %s\n", st.Bold(seriesName(item.Bookmark)),
+				st.Dim(ui.Dot), discover.ChapterRangeLabel(item.Summary.NewChapters))
+			completed++
+		}
+		if completed > 0 {
+			fmt.Fprint(&b, "\n")
+		}
+		fmt.Fprintf(&b, "  %s\n", st.Bold("Problems"))
 		for _, item := range result.Bookmarks {
 			if item.Err == nil && item.Summary.Failures() == 0 {
 				continue
 			}
 			fmt.Fprintf(&b, "  %s\n    %s\n", st.Bold(seriesName(item.Bookmark)), st.Dim(problemDetail(item)))
 		}
+		if result.Totals.New > 0 || stats != "" {
+			fmt.Fprint(&b, "\n")
+		}
 		if result.Totals.New > 0 {
-			fmt.Fprintf(&b, "\n  %s\n", st.Dim(downloadCount(result.Totals, dryRun)))
+			fmt.Fprintf(&b, "  %s\n", st.Dim(downloadCount(result.Totals, dryRun)))
 		}
 		if stats != "" {
 			fmt.Fprintf(&b, "  %s\n", stats)
@@ -103,6 +122,13 @@ func successTitle(dryRun bool) string {
 		return "Dry run complete"
 	}
 	return "Sync complete"
+}
+
+func downloadHeading(dryRun bool) string {
+	if dryRun {
+		return "Would download"
+	}
+	return "Downloaded"
 }
 
 func downloadCount(s sync.Summary, dryRun bool) string {

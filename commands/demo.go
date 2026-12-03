@@ -75,6 +75,14 @@ func demoBars(partial bool) {
 	}
 	index.Clear()
 
+	totalChapters := 5
+	if partial {
+		totalChapters = 1
+	}
+	leftChapters := totalChapters
+	progress.SetStatus(demoChapterStatus(leftChapters, totalChapters))
+	defer progress.ClearStatus()
+
 	if partial {
 		bar := progress.New("The Beginning After the End", "Chapter 338", "pages", 24)
 		for i := 0; i < 8; i++ {
@@ -101,9 +109,15 @@ func demoBars(partial bool) {
 				demoPause()
 				bar.Add(1)
 			}
+			leftChapters--
+			progress.SetStatus(demoChapterStatus(leftChapters, totalChapters))
 		}
 		bar.Clear()
 	}
+}
+
+func demoChapterStatus(left, total int) string {
+	return fmt.Sprintf("Overall %s %d of %d chapters left", ui.Dot, left, total)
 }
 
 func demoPause() {

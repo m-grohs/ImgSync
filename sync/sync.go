@@ -16,6 +16,7 @@ import (
 
 	"imgsync/discover"
 	"imgsync/fetch"
+	"imgsync/internal/ui"
 	"imgsync/progress"
 	"imgsync/state"
 )
@@ -565,8 +566,46 @@ func displayName(b state.Bookmark) string {
 	return b.Slug
 }
 
+// chapterStatus is the whole-run status shown above the current download bar.
+// It counts chapters, not pages, so progress stays meaningful across series
+// with different chapter lengths.
+type chapterStatus struct {
+	total int
+	left  int
+}
+
+func newChapterStatus(total int) *chapterStatus {
+	return &chapterStatus{total: total, left: total}
+}
+
+func (c *chapterStatus) line() string {
+	return fmt.Sprintf("Overall %s %d of %d chapters left", ui.Dot, c.left, c.total)
+}
+
+func (c *chapterStatus) start() {
+	if c.total > 0 {
+		progress.SetStatus(c.line())
+	}
+}
+
+func (c *chapterStatus) chapterDone() {
+	if c.left > 0 {
+		c.left--
+	}
+	if c.total > 0 {
+		progress.SetStatus(c.line())
+	}
+}
+
+func (c *chapterStatus) clear() {
+	if c.total > 0 {
+		progress.ClearStatus()
+	}
+}
+
 // downloadSeries downloads the pages of every plan under one live bar per
 // series. The bar counts pages and switches its detail to the current chapter.
+// onChapter is called after each planned chapter is processed.
 func downloadSeries(
 	ctx context.Context,
 	f *fetch.Fetcher,
@@ -576,6 +615,7 @@ func downloadSeries(
 	plans []chapterPlan,
 	dryRun, verify bool,
 	limit *int,
+	onChapter func(),
 ) (Summary, error) {
 	summary := Summary{}
 	slug := bookmark.Slug
@@ -669,6 +709,9 @@ func downloadSeries(
 				slog.Debug("chapter synced", "bookmark", slug, "chapter", ref.Number, "pages", len(chapter.Pages))
 			}
 		}
+		if onChapter != nil {
+			onChapter()
+		}
 	}
 
 	return summary, nil
@@ -698,7 +741,7 @@ func SyncSeries(
 	if err != nil {
 		return summary, err
 	}
-	downloaded, err := downloadSeries(ctx, f, st, bookmark, outRoot, plans, dryRun, verify, limit)
+	downloaded, err := downloadSeries(ctx, f, st, bookmark, outRoot, plans, dryRun, verify, limit, nil)
 	summary.Add(downloaded)
 	return summary, err
 }
@@ -1016,6 +1059,18 @@ func SyncAll(ctx context.Context, f *fetch.Fetcher, st *state.State, opts Option
 	indexBar.SetDetail("")
 	indexBar.Clear()
 
+	// The overall status only covers chapters that are queued for download.
+	// It stays above each series bar and is cleared before the run summary.
+	downloadChapters := 0
+	for i := range runs {
+		if runs[i].err == nil && !runs[i].skip {
+			downloadChapters += len(runs[i].plans)
+		}
+	}
+	overall := newChapterStatus(downloadChapters)
+	overall.start()
+	defer overall.clear()
+
 	for _, run := range runs {
 		if err := ctx.Err(); err != nil {
 			break
@@ -1032,7 +1087,7 @@ func SyncAll(ctx context.Context, f *fetch.Fetcher, st *state.State, opts Option
 		}
 		if !run.skip && err == nil {
 			var downloaded Summary
-			downloaded, err = downloadSeries(ctx, f, st, b, run.outRoot, run.plans, opts.DryRun, opts.Verify, run.limit)
+			downloaded, err = downloadSeries(ctx, f, st, b, run.outRoot, run.plans, opts.DryRun, opts.Verify, run.limit, overall.chapterDone)
 			// Keep pages that finished before a cancellation or error so the
 			// interrupt summary can report saved progress accurately.
 			summary.Add(downloaded)
