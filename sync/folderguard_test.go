@@ -257,3 +257,269 @@ func TestSyncAllExistingSeriesFolder(t *testing.T) {
 		}
 	})
 }
+
+func openSyncTestState(t *testing.T) *state.State {
+	t.Helper()
+	st, err := state.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestSeriesOutRootRenamesSingleCaseVariant(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("IMGSYNC_OUTPUT", base)
+	st := openSyncTestState(t)
+
+	const slug = "the-last-warrior-abc123"
+	const title = "The Last Warrior"
+	from := filepath.Join(base, "The last warrior")
+	oldPage := filepath.Join(from, "Chapter 001", "001.webp")
+	if err := os.MkdirAll(filepath.Dir(oldPage), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldPage, []byte("img"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertPage(slug, "001", 0, "url", oldPage, "", "", "sha", 3); err != nil {
+		t.Fatal(err)
+	}
+
+	b := state.Bookmark{Slug: slug, Title: title}
+	dryPath, err := seriesOutRoot(st, b, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dryPath != from {
+		t.Fatalf("dry-run seriesOutRoot = %q, want existing folder %q", dryPath, from)
+	}
+	if !isDir(from) {
+		t.Fatal("dry run must not rename the folder")
+	}
+
+	got, err := seriesOutRoot(st, b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(base, title)
+	if got != want {
+		t.Fatalf("seriesOutRoot = %q, want %q", got, want)
+	}
+	if !isDir(want) {
+		t.Fatalf("expected %s to exist", want)
+	}
+	if isDir(from) {
+		t.Fatalf("case-variant folder %s still exists", from)
+	}
+
+	pages, err := st.PagesForBookmark(slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantPage := filepath.Join(want, "Chapter 001", "001.webp"); len(pages) != 1 || pages[0].Path != wantPage {
+		t.Fatalf("pages = %+v, want path %q", pages, wantPage)
+	}
+}
+
+func TestSeriesOutRootKeepsMultipleCaseVariants(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("IMGSYNC_OUTPUT", base)
+	st := openSyncTestState(t)
+
+	const slug = "the-last-warrior-abc123"
+	const title = "The Last Warrior"
+	legacy := filepath.Join(base, "the last warrior")
+	variant := filepath.Join(base, "The last warrior")
+	for _, dir := range []string{legacy, variant} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	b := state.Bookmark{Slug: slug, Title: title}
+	got, err := seriesOutRoot(st, b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != legacy {
+		t.Fatalf("seriesOutRoot = %q, want legacy folder %q", got, legacy)
+	}
+	for _, dir := range []string{legacy, variant} {
+		if !isDir(dir) {
+			t.Fatalf("multiple matches must not be renamed, %s is missing", dir)
+		}
+	}
+
+	exact := filepath.Join(base, title)
+	if err := os.MkdirAll(exact, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err = seriesOutRoot(st, b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != exact {
+		t.Fatalf("seriesOutRoot = %q, want exact case %q", got, exact)
+	}
+	if isDir(filepath.Join(base, "the-last-warrior-abc123")) {
+		t.Fatal("unexpected renamed folder")
+	}
+}
+
+func TestFindSeriesFolderConflictCaseVariant(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("IMGSYNC_OUTPUT", base)
+	st := openSyncTestState(t)
+
+	const slug = "the-last-warrior-abc123"
+	const title = "The Last Warrior"
+	variant := filepath.Join(base, "The last warrior")
+	page := filepath.Join(variant, "Chapter 001", "001.webp")
+	if err := os.MkdirAll(filepath.Dir(page), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(page, []byte("img"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b := state.Bookmark{Slug: slug, Title: title}
+	got, err := findSeriesFolderConflict(st, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.path != variant || got.chapters != 1 {
+		t.Fatalf("case-variant folder: conflict = %+v", got)
+	}
+
+	if err := st.UpsertPage(slug, "001", 0, "url", page, "", "", "sha", 3); err != nil {
+		t.Fatal(err)
+	}
+	got, err = findSeriesFolderConflict(st, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Fatalf("owned case-variant folder: conflict = %+v", got)
+	}
+}
+
+func TestFindSeriesFolderConflictOwnedByOtherBookmark(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("IMGSYNC_OUTPUT", base)
+	st := openSyncTestState(t)
+
+	const slug = "the-last-warrior-abc123"
+	const other = "other-bookmark"
+	variant := filepath.Join(base, "The last warrior")
+	page := filepath.Join(variant, "Chapter 001", "001.webp")
+	if err := os.MkdirAll(filepath.Dir(page), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(page, []byte("img"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertBookmark(other, "other-id", "https://example.com/comics/other", "Other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertPage(other, "001", 0, "url", page, "", "", "sha", 3); err != nil {
+		t.Fatal(err)
+	}
+
+	b := state.Bookmark{Slug: slug, Title: "The Last Warrior"}
+	got, err := findSeriesFolderConflict(st, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.owner != other || got.path != variant {
+		t.Fatalf("other owner: conflict = %+v", got)
+	}
+
+	// Sharing the folder with the other bookmark makes it usable again.
+	if err := st.UpsertPage(slug, "001", 0, "url", page, "", "", "sha", 3); err != nil {
+		t.Fatal(err)
+	}
+	got, err = findSeriesFolderConflict(st, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Fatalf("shared folder: conflict = %+v", got)
+	}
+
+	root, err := seriesOutRoot(st, b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(base, b.Title); root != want {
+		t.Fatalf("seriesOutRoot = %q, want %q", root, want)
+	}
+	if !isDir(filepath.Join(base, b.Title)) {
+		t.Fatal("shared folder was not renamed to its title case")
+	}
+}
+
+func TestSyncAllRenamesCaseInsensitiveSeriesFolder(t *testing.T) {
+	disableProgress(t)
+	base := t.TempDir()
+	t.Setenv("IMGSYNC_OUTPUT", base)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/series/a"):
+			_, _ = w.Write([]byte(`<a href="/chapter/1">Chapter 1</a><a href="/chapter/2">Chapter 2</a>`))
+		case strings.HasPrefix(r.URL.Path, "/chapter/"):
+			_, _ = w.Write([]byte(`<img src="/img/1.png">`))
+		default:
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("new"))
+		}
+	}))
+	defer srv.Close()
+
+	st := openSyncTestState(t)
+	if _, err := st.UpsertBookmark("a", "id", srv.URL+"/series/a", "Series A"); err != nil {
+		t.Fatal(err)
+	}
+
+	oldDir := filepath.Join(base, "series a")
+	oldPage := filepath.Join(oldDir, "Chapter 001", "001.png")
+	if err := os.MkdirAll(filepath.Dir(oldPage), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldPage, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertPage("a", "001", 0, "url", oldPage, "", "", "sha", 3); err != nil {
+		t.Fatal(err)
+	}
+
+	f := fetch.New()
+	defer f.Close()
+	result, err := SyncAll(t.Context(), f, st, Options{AssumeYes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failures := result.Failures(); len(failures) != 0 {
+		t.Fatalf("failures = %v", failures)
+	}
+
+	newDir := filepath.Join(base, "Series A")
+	if !isDir(newDir) {
+		t.Fatalf("expected %s to exist", newDir)
+	}
+	if isDir(oldDir) {
+		t.Fatalf("case-variant folder %s still exists", oldDir)
+	}
+	if _, err := os.Stat(filepath.Join(newDir, "Chapter 001", "001.png")); err != nil {
+		t.Fatalf("existing page was not moved: %v", err)
+	}
+	got, err := st.GetPage("a", "002", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(newDir, "Chapter 002", "001.png"); got == nil || got.Path != want {
+		t.Fatalf("new page = %+v, want path %q", got, want)
+	}
+}

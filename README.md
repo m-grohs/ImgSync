@@ -91,6 +91,12 @@ stay missing. `imgsync unsync <ref>` clears the cutoff.
 
 ### Existing series folders
 
+New series folders use the stored title's capitalization. Before creating one,
+`run` looks for an existing folder whose name matches the title ignoring case.
+A single match is renamed to the title's spelling; when several match, the
+exact title case is used and the others are left alone. A folder owned only by
+a different bookmark is never renamed or reused.
+
 If a series folder already has files that are not in the database, `run` asks
 before using it because files there may be overwritten. `--yes` accepts;
 `--dry-run` only reports. Bookmarks with a location set by `set-location` are

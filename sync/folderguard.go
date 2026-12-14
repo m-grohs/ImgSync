@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"imgsync/config"
@@ -21,6 +23,17 @@ type folderConflict struct {
 	path     string
 	chapters int
 	files    int
+	owner    string // another bookmark that owns the folder, when set
+}
+
+// seriesFolderChoice is the resolved folder for a bookmark without an explicit
+// location. selected is the existing folder to use or the target path to
+// create. renameFrom is set when selected must be renamed to target first.
+type seriesFolderChoice struct {
+	target     string
+	selected   string
+	renameFrom string
+	candidates []string
 }
 
 // seriesCandidatePaths returns the title-based folder and the legacy
@@ -34,16 +47,136 @@ func seriesCandidatePaths(b state.Bookmark) (target, legacy string, err error) {
 		filepath.Join(base, discover.SeriesFolder(b.Slug)), nil
 }
 
+// seriesFolderCandidates returns the title-based target, the legacy slug-based
+// folder and every existing directory matching the target name ignoring case.
+// Matches are sorted so choosing among more than one is deterministic.
+func seriesFolderCandidates(b state.Bookmark) (target, legacy string, matches []string, err error) {
+	base, err := config.OutputDir()
+	if err != nil {
+		return "", "", nil, err
+	}
+	targetName := discover.SeriesFolderName(b.Title, b.Slug)
+	target = filepath.Join(base, targetName)
+	legacy = filepath.Join(base, discover.SeriesFolder(b.Slug))
+
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return target, legacy, nil, nil
+		}
+		return "", "", nil, err
+	}
+
+	add := func(path string) {
+		for _, existing := range matches {
+			if existing == path || sameDir(existing, path) {
+				return
+			}
+		}
+		matches = append(matches, path)
+	}
+	for _, entry := range entries {
+		path := filepath.Join(base, entry.Name())
+		if isDir(path) && strings.EqualFold(entry.Name(), targetName) {
+			add(path)
+		}
+	}
+	if isDir(legacy) {
+		add(legacy)
+	}
+	slices.Sort(matches)
+	return target, legacy, matches, nil
+}
+
+// resolveSeriesFolder picks the on-disk folder for a bookmark. A single
+// case-insensitive match is renamed to the title's case; multiple matches are
+// left untouched and chosen by preference.
+func resolveSeriesFolder(st *state.State, b state.Bookmark) (seriesFolderChoice, error) {
+	target, legacy, matches, err := seriesFolderCandidates(b)
+	if err != nil {
+		return seriesFolderChoice{}, err
+	}
+	choice := seriesFolderChoice{target: target, selected: target, candidates: matches}
+
+	switch len(matches) {
+	case 0:
+		return choice, nil
+	case 1:
+		if sameDir(matches[0], target) {
+			return choice, nil
+		}
+		choice.selected = matches[0]
+		choice.renameFrom = matches[0]
+		return choice, nil
+	default:
+		selected, err := chooseSeriesFolder(st, b.Slug, target, legacy, matches)
+		if err != nil {
+			return seriesFolderChoice{}, err
+		}
+		choice.selected = selected
+		return choice, nil
+	}
+}
+
+// chooseSeriesFolder prefers the exact title case, then a folder holding pages
+// of the bookmark, then the legacy slug folder, then the first sorted match.
+func chooseSeriesFolder(st *state.State, slug, target, legacy string, matches []string) (string, error) {
+	if slices.Contains(matches, target) {
+		return target, nil
+	}
+
+	pages, err := st.PagesForBookmark(slug)
+	if err != nil {
+		return "", err
+	}
+	owned := map[string]bool{}
+	for _, p := range pages {
+		if p.Path == "" {
+			continue
+		}
+		for _, match := range matches {
+			if withinDir(p.Path, match) {
+				owned[match] = true
+			}
+		}
+	}
+	for _, match := range matches {
+		if owned[match] && samePath(match, legacy) {
+			return match, nil
+		}
+	}
+	for _, match := range matches {
+		if owned[match] {
+			return match, nil
+		}
+	}
+	for _, match := range matches {
+		if samePath(match, legacy) {
+			return match, nil
+		}
+	}
+	return matches[0], nil
+}
+
 // findSeriesFolderConflict reports an existing, non-empty series folder that is
 // not associated with the bookmark. Bookmarks with an explicit location are
 // exempt: set-location has already integrated their files into the database.
 func findSeriesFolderConflict(st *state.State, b state.Bookmark) (*folderConflict, error) {
-	target, legacy, err := seriesCandidatePaths(b)
+	choice, err := resolveSeriesFolder(st, b)
 	if err != nil {
 		return nil, err
 	}
+	if len(choice.candidates) == 0 {
+		return nil, nil
+	}
+	if len(choice.candidates) > 1 {
+		slog.Warn(
+			"multiple series folders match the title ignoring case - using one and leaving the others untouched",
+			"bookmark", b.Slug, "using", choice.selected, "candidates", choice.candidates,
+		)
+	}
 
-	owned, err := folderOwned(st, b.Slug, target, legacy)
+	owned, err := folderOwnedPath(st, b.Slug, choice.selected)
 	if err != nil {
 		return nil, err
 	}
@@ -51,44 +184,112 @@ func findSeriesFolderConflict(st *state.State, b state.Bookmark) (*folderConflic
 		return nil, nil
 	}
 
-	for _, path := range []string{target, legacy} {
-		if path == "" || !isDir(path) {
-			continue
-		}
-		chapters, files := folderContents(path)
-		if chapters == 0 && files == 0 {
-			continue
-		}
-		return &folderConflict{slug: b.Slug, path: path, chapters: chapters, files: files}, nil
+	owner, err := otherOwner(st, b.Slug, choice.selected)
+	if err != nil {
+		return nil, err
 	}
-	return nil, nil
+	if owner != "" {
+		return &folderConflict{slug: b.Slug, path: choice.selected, owner: owner}, nil
+	}
+
+	chapters, files := folderContents(choice.selected)
+	if chapters == 0 && files == 0 {
+		return nil, nil
+	}
+	return &folderConflict{slug: b.Slug, path: choice.selected, chapters: chapters, files: files}, nil
 }
 
-// folderOwned reports whether any synced page of the bookmark is stored under
-// one of the candidate folders. That makes a normal incremental sync silent;
-// only folders with no database connection are treated as conflicts.
-func folderOwned(st *state.State, slug string, roots ...string) (bool, error) {
+// folderOwnedPath reports whether the bookmark has data in path. Chapter rows
+// count only when the bookmark has no page rows at all, which is the state left
+// by unsync; otherwise they cannot tell two candidate folders apart.
+func folderOwnedPath(st *state.State, slug, path string) (bool, error) {
 	pages, err := st.PagesForBookmark(slug)
 	if err != nil {
 		return false, err
 	}
 	for _, p := range pages {
-		if p.Path == "" {
-			continue
-		}
-		for _, root := range roots {
-			if withinDir(p.Path, root) {
-				return true, nil
-			}
+		if p.Path != "" && withinDir(p.Path, path) {
+			return true, nil
 		}
 	}
-	// unsync deletes page rows but keeps chapter rows. The folder still belongs
-	// to this bookmark, and re-downloading into it is intentional.
+	if len(pages) > 0 {
+		return false, nil
+	}
 	chapters, err := st.AllChaptersForBookmark(slug)
 	if err != nil {
 		return false, err
 	}
 	return len(chapters) > 0, nil
+}
+
+// otherOwner returns the slug of a different bookmark that owns path, either
+// through stored page paths or by already having chapters in its own folder.
+func otherOwner(st *state.State, slug, path string) (string, error) {
+	bookmarks, err := st.ListBookmarks()
+	if err != nil {
+		return "", err
+	}
+	for _, b := range bookmarks {
+		if b.Slug == slug {
+			continue
+		}
+		pages, err := st.PagesForBookmark(b.Slug)
+		if err != nil {
+			return "", err
+		}
+		for _, p := range pages {
+			if p.Path != "" && withinDir(p.Path, path) {
+				return b.Slug, nil
+			}
+		}
+		matches, err := bookmarkFolderMatches(b, path)
+		if err != nil {
+			return "", err
+		}
+		if !matches {
+			continue
+		}
+		chapters, err := st.AllChaptersForBookmark(b.Slug)
+		if err != nil {
+			return "", err
+		}
+		if len(chapters) > 0 {
+			return b.Slug, nil
+		}
+	}
+	return "", nil
+}
+
+func bookmarkFolderMatches(b state.Bookmark, path string) (bool, error) {
+	if b.Location != "" {
+		return samePath(b.Location, path), nil
+	}
+	target, legacy, err := seriesCandidatePaths(b)
+	if err != nil {
+		return false, err
+	}
+	return samePath(target, path) || samePath(legacy, path), nil
+}
+
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// sameDir reports whether two paths name the same directory, which also covers
+// case-insensitive filesystems where only the spelling differs.
+func sameDir(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
 }
 
 // withinDir reports whether path is inside dir, comparing clean absolute paths.

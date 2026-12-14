@@ -783,43 +783,53 @@ func relinkRenamedPaths(st *state.State, slug string, renamed map[string]string)
 }
 
 // seriesOutRoot is the download folder for a bookmark without an explicit
-// location. Folders created by older versions from the lowercase URL slug are
-// renamed to the title-based name once, so downloads stay in one folder.
+// location. A single existing folder matching the title ignoring case is
+// renamed to the title's spelling once, so downloads stay in one folder.
+// Multiple matches are left untouched and chosen by preference.
 func seriesOutRoot(st *state.State, b state.Bookmark, dryRun bool) (string, error) {
-	target, legacy, err := seriesCandidatePaths(b)
+	choice, err := resolveSeriesFolder(st, b)
 	if err != nil {
 		return "", err
 	}
-	if target == legacy {
-		return target, nil
+	if choice.renameFrom == "" {
+		return choice.selected, nil
 	}
 
-	targetExists := isDir(target)
-	legacyExists := isDir(legacy)
-	switch {
-	case !targetExists && legacyExists:
-		if dryRun {
-			return legacy, nil
-		}
-		if err := os.Rename(legacy, target); err != nil {
-			slog.Warn(
-				"cannot rename series folder to title - keeping the existing folder",
-				"bookmark", b.Slug, "from", legacy, "to", target, "error", err,
-			)
-			return legacy, nil
-		}
-		if err := relinkPagePaths(st, b.Slug, legacy, target); err != nil {
-			slog.Warn("series folder renamed but stored page paths were not updated", "bookmark", b.Slug, "error", err)
-		} else {
-			slog.Info("series folder renamed to title", "bookmark", b.Slug, "from", legacy, "to", target)
-		}
-	case targetExists && legacyExists:
-		slog.Warn(
-			"both title-based and slug-based series folders exist - using the title-based one",
-			"bookmark", b.Slug, "title_folder", target, "slug_folder", legacy,
-		)
+	owned, err := folderOwnedPath(st, b.Slug, choice.renameFrom)
+	if err != nil {
+		return "", err
 	}
-	return target, nil
+	if !owned {
+		owner, err := otherOwner(st, b.Slug, choice.renameFrom)
+		if err != nil {
+			return "", err
+		}
+		if owner != "" {
+			return "", fmt.Errorf(
+				"series folder %s belongs to bookmark %s; use set-location or rename it manually",
+				choice.renameFrom, owner,
+			)
+		}
+	}
+
+	if dryRun {
+		slog.Info("would rename series folder to title",
+			"bookmark", b.Slug, "from", choice.renameFrom, "to", choice.target)
+		return choice.renameFrom, nil
+	}
+	if err := os.Rename(choice.renameFrom, choice.target); err != nil {
+		slog.Warn(
+			"cannot rename series folder to title - keeping the existing folder",
+			"bookmark", b.Slug, "from", choice.renameFrom, "to", choice.target, "error", err,
+		)
+		return choice.renameFrom, nil
+	}
+	if err := relinkPagePaths(st, b.Slug, choice.renameFrom, choice.target); err != nil {
+		slog.Warn("series folder renamed but stored page paths were not updated", "bookmark", b.Slug, "error", err)
+	} else {
+		slog.Info("series folder renamed to title", "bookmark", b.Slug, "from", choice.renameFrom, "to", choice.target)
+	}
+	return choice.target, nil
 }
 
 // normalizeChapterFolders renames legacy lowercase chapter folders to the
@@ -976,6 +986,21 @@ func SyncAll(ctx context.Context, f *fetch.Fetcher, st *state.State, opts Option
 			continue
 		}
 		if conflict == nil {
+			continue
+		}
+		if conflict.owner != "" {
+			conflictErr := fmt.Errorf(
+				"series folder %s belongs to bookmark %s; use set-location or rename it manually",
+				conflict.path, conflict.owner,
+			)
+			if opts.DryRun {
+				slog.Warn("series folder belongs to another bookmark",
+					"bookmark", run.bookmark.Slug, "path", conflict.path, "owner", conflict.owner)
+				run.skip = true
+				run.skipNote = "skipped: series folder belongs to another bookmark"
+				continue
+			}
+			run.skip, run.err = true, conflictErr
 			continue
 		}
 		if opts.DryRun {
