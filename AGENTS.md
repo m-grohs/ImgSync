@@ -514,3 +514,17 @@ For every new implementation task, follow this sequence:
     push status, and outstanding issues.
 
 This workflow is mandatory for all implementation tasks.
+
+## Agent skills
+
+### Issue tracker
+
+Issues for this repo are tracked in GitHub Issues for `m-grohs/ImgSync` (use `gh`). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Uses the default triage label vocabulary (role name = label string). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context domain docs layout (`GLOSSARY.md` + `docs/adr/` at repo root). See `docs/agents/domain.md`.
